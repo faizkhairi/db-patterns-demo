@@ -1,0 +1,52 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// Used by P2-A (Indexing demo)
+model Product {
+  id        String   @id @default(uuid())
+  name      String
+  category  String
+  price     Float
+  createdAt DateTime @default(now())
+
+  // Index added manually for the "fast" endpoint demo
+  @@index([category])
+  @@map("products")
+}
+
+// Used by P2-B (N+1 demo)
+model Author {
+  id    String @id @default(uuid())
+  name  String
+  email String @unique
+  posts Post[]
+
+  @@map("authors")
+}
+
+model Post {
+  id        String   @id @default(uuid())
+  title     String
+  content   String
+  authorId  String
+  createdAt DateTime @default(now())
+  author    Author   @relation(fields: [authorId], references: [id], onDelete: Cascade)
+
+  @@index([authorId])
+  @@map("posts")
+}
+
+// Used by P2-C (Transactions demo)
+model Account {
+  id      String @id @default(uuid())
+  name    String
+  balance Float  @default(0)
+
+  @@map("accounts")
+}

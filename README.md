@@ -70,7 +70,7 @@ npm run dev
 
 ### Query Execution Plans (`P2-E`)
 
-`GET /query-plan/analyze?sql=SELECT...` wraps a caller-supplied read-only query in `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)`. Only `SELECT`/`WITH` statements are allowed (regex-gated) since this executes against a live connection.
+`GET /query-plan/analyze?sql=SELECT...` wraps a caller-supplied read-only query in `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)`. `EXPLAIN ANALYZE` executes the statement it wraps, so a `SELECT`/`WITH` prefix check alone is not enough (a data-modifying CTE would still slip through). The query is only accepted if it contains no `;` and starts with `SELECT`/`WITH`, and it then runs inside a Prisma interactive transaction that is set `READ ONLY` with a 5s `statement_timeout` before the `EXPLAIN` runs, so any write attempt is rejected by Postgres itself and long-running queries (e.g. `pg_sleep`) are killed.
 
 ### Backup & Restore (`P2-F`)
 

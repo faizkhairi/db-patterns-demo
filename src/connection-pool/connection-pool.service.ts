@@ -17,7 +17,7 @@ export class ConnectionPoolService {
     `;
     return {
       ...stats[0],
-      note: 'Without PgBouncer: each request opens a new connection. With PgBouncer (port 5442): connections are pooled, max 10 to Postgres.',
+      note: 'The app connects directly to Postgres through Prisma\'s own pool. PgBouncer (port 5442) caps the Postgres connections of its clients at 10.',
     };
   }
 }

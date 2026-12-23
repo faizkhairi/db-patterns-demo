@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/faizkhairi/db-patterns-demo/actions/workflows/ci.yml/badge.svg)](https://github.com/faizkhairi/db-patterns-demo/actions/workflows/ci.yml)
 
-A NestJS + Prisma + PostgreSQL project demonstrating core database engineering patterns with working, runnable endpoints. Each pattern has a "before" and "after" so the effect is directly observable in the response.
+A NestJS + Prisma + PostgreSQL project demonstrating core database engineering patterns with working, runnable endpoints. The indexing and N+1 patterns have a "before" and an "after" endpoint, so the effect is observable in the response.
 
 Built by [Faiz Khairi](https://github.com/faizkhairi) as a companion to [microservices-demo](https://github.com/faizkhairi/microservices-demo), focused specifically on database engineering depth: indexing, N+1 queries, transactions, connection pooling, query plans, backups, and read replicas.
 
@@ -12,10 +12,10 @@ Built by [Faiz Khairi](https://github.com/faizkhairi) as a companion to [microse
 
 | Pattern | Endpoint | What It Shows |
 |---------|----------|----------------|
-| **Indexing** | `GET /indexing/slow` vs `GET /indexing/fast` | `EXPLAIN ANALYZE` output before/after `@@index([category])` |
-| **N+1 Query Problem** | `GET /n-plus-one/bad` vs `GET /n-plus-one/fixed` | Query count: 1001 (naive loop) vs 2 (Prisma `include`) |
+| **Indexing** | `GET /indexing/slow` vs `GET /indexing/fast` | The same query under `EXPLAIN ANALYZE` without and with `@@index([category])`: `Seq Scan` vs `Bitmap Heap Scan` |
+| **N+1 Query Problem** | `GET /n-plus-one/bad` vs `GET /n-plus-one/fixed` | Query count: 11 (naive loop) vs 2 (Prisma `include`) at the default `limit=10`; 1001 vs 2 at `limit=1000` |
 | **Transactions & Atomicity** | `POST /transactions/transfer` | `prisma.$transaction`: balance transfer either fully commits or fully rolls back |
-| **Connection Pooling** | `GET /connection-pool/stats` | Live `pg_stat_activity` connection counts, with/without PgBouncer |
+| **Connection Pooling** | `GET /connection-pool/stats` | Live `pg_stat_activity` connection counts for the database |
 | **Query Execution Plans** | `GET /query-plan/analyze?sql=...` | Wraps arbitrary read-only queries in `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` |
 | **Backup & Restore** | `scripts/backup.sh`, `scripts/restore.sh`, `scripts/verify-backup.sh` | `pg_dump`/`pg_restore` with a restore-to-temp-db integrity check |
 | **Read Replicas** | `GET /read-replica/products` vs `POST /read-replica/products` | Reads routed to a streaming replica; writes always go to primary |
@@ -40,21 +40,21 @@ cd db-patterns-demo
 docker compose up -d
 
 # Seed 100k products, 1k authors with 10 posts each, and 2 demo accounts.
-# Run once: a second run adds another 100k products, then fails on the unique author emails.
+# Run once: a second run adds another 100k products, then exits non-zero on the unique author emails.
 cp .env.example .env
 npm ci
 npx prisma generate
 npm run seed
 ```
 
-To run the API from source with reload instead of in Docker:
+To run the API from source instead of in Docker (`npm run dev` reloads on change; `npm run build && npm run start:prod` runs the compiled app):
 
 ```bash
 docker compose stop app
 npm run dev
 ```
 
-The replication role and slot are created only when the primary initialises an empty data volume. If you have volumes from an earlier version of this repo, remove them first with `docker compose down -v` (this deletes the demo data).
+The replication role and slot are created only when the primary initialises an empty data volume. If you have volumes from an earlier version of this repo, remove them first with `docker compose down -v` (this deletes the demo data). The same command recovers a primary whose first start was interrupted: its data volume is no longer empty, so the setup script does not run again by itself.
 
 All published ports are bound to `127.0.0.1`. The passwords in `docker-compose.yml` are demo values for local use only.
 
@@ -71,11 +71,11 @@ All published ports are bound to `127.0.0.1`. The passwords in `docker-compose.y
 
 ### Indexing (`P2-A`)
 
-`Product` has 100,000 seeded rows across 8 categories. `/indexing/slow` and `/indexing/fast` run the identical query (`SELECT * FROM products WHERE category = $1`), but the schema's `@@index([category])` means the planner picks an Index Scan once the index exists. Compare the `durationMs` and the `Plan` node type (`Seq Scan` vs `Index Scan` / `Bitmap Heap Scan`) in the JSON response.
+The seed writes 100,000 products across 8 categories, 12,500 per category. `/indexing/slow` and `/indexing/fast` run the identical query (`SELECT * FROM products WHERE category = $1`, default `category=Electronics`) under `EXPLAIN ANALYZE`, with parallel workers off. The index exists for both: `slow` disables index and bitmap scans inside its transaction, so Postgres reads the whole table (`planType: "Seq Scan"`), while `fast` lets the planner use `@@index([category])` (`planType: "Bitmap Heap Scan"`). Both report `rows: 12500`. `durationMs` depends on the machine and the cache, and the gap can be small when a query returns one row in eight.
 
 ### N+1 Query Problem (`P2-B`)
 
-`/n-plus-one/bad` fetches N authors, then loops and issues a separate `findMany` for each author's posts: 1 + N queries. `/n-plus-one/fixed` uses Prisma's `include: { posts: true }`, which batches into a single `IN (...)` query. The response's `queryCount` field makes the difference explicit instead of requiring a query-log diff.
+`/n-plus-one/bad` fetches N authors, then loops and issues a separate `findMany` for each author's posts: 1 + N queries. `/n-plus-one/fixed` uses Prisma's `include: { posts: true }`, which loads all their posts with one `IN (...)` query: 2 queries in total. `limit` defaults to 10 (11 vs 2 queries); the seed has 1,000 authors, so `?limit=1000` gives 1001 vs 2. The response reports this as `queryCount`, and CI checks it against the statements Postgres logs.
 
 ### Transactions & Atomicity (`P2-C`)
 
@@ -99,8 +99,9 @@ The app itself connects directly to the primary, not through PgBouncer. To point
 
 `postgres-replica` is a physical streaming replica of the primary, running as a hot standby:
 
-- When the primary first initialises, `docker/primary/01-replication.sh` creates a `replicator` role, a replication slot and the matching `pg_hba.conf` entry.
+- When the primary first initialises, `docker/primary/01-replication.sh` creates a `replicator` role, a replication slot and a `pg_hba.conf` entry limited to the server's own subnets (`samenet`).
 - When the replica first starts, `docker/replica/entrypoint.sh` waits for the primary, copies it with `pg_basebackup -R -X stream` and starts Postgres in standby mode.
+- The replica is healthy only while it is a standby that is streaming from the primary, so it turns unhealthy while the primary is down.
 - The replica rejects writes. Replication is asynchronous, so a read can briefly lag behind a write.
 - The slot keeps WAL for a stopped replica, up to 1 GB (`max_slot_wal_keep_size`). Past that the slot is invalidated; `docker compose down -v` rebuilds both databases.
 
@@ -120,7 +121,7 @@ docker compose exec postgres-primary psql -U postgres -c "SELECT usename, state,
 - **Prisma ORM**: schema in `prisma/schema.prisma`, raw `$queryRaw`/`$queryRawUnsafe` where the pattern requires seeing the actual SQL plan
 - **PostgreSQL 16**: primary + streaming replica
 - **PgBouncer**: connection pooling in transaction mode, on port 5442
-- **Docker Compose**: the whole stack, including the app, with one command. CI starts it and checks replication, the read-only replica and the connection cap
+- **Docker Compose**: the whole stack, including the app, with one command. CI starts it and checks replication, the read-only replica, the connection cap, the indexing plans and the N+1 query counts
 
 ---
 

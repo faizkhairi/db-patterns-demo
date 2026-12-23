@@ -31,6 +31,9 @@ jobs:
       - name: Generate Prisma client
         run: npx prisma generate
 
+      - name: Type check
+        run: npm run typecheck
+
       - name: Build
         run: npm run build
 
@@ -55,10 +58,22 @@ jobs:
 
       - name: (a) Replica is streaming
         run: |
-          row=$(docker compose exec -T postgres-primary psql -U postgres -d db_patterns -tAc \
-            "SELECT r.usename, r.state, r.sync_state, s.slot_name, s.active FROM pg_stat_replication r JOIN pg_replication_slots s ON s.active_pid = r.pid")
+          for i in $(seq 1 20); do
+            row=$(docker compose exec -T postgres-primary psql -U postgres -d db_patterns -tAc \
+              "SELECT r.usename, r.state, r.sync_state, s.slot_name, s.active FROM pg_stat_replication r JOIN pg_replication_slots s ON s.active_pid = r.pid")
+            [ "$row" = "replicator|streaming|async|replica_slot|t" ] && break
+            sleep 1
+          done
           echo "PROOF (a) pg_stat_replication: $row"
           [ "$row" = "replicator|streaming|async|replica_slot|t" ]
+
+      - name: Replication setup is narrow and safe to rerun
+        run: |
+          primary() { docker compose exec -T postgres-primary psql -U postgres -d db_patterns -qtAc "$1"; }
+          docker compose exec -T postgres-primary bash /docker-entrypoint-initdb.d/01-replication.sh
+          rules=$(primary "SELECT address FROM pg_hba_file_rules WHERE 'replicator' = ANY(user_name)")
+          echo "PROOF hba: replication rules for replicator after a rerun: $rules"
+          [ "$rules" = "samenet" ]
 
       - name: (b) A row written on the primary reaches the replica
         run: |
@@ -132,12 +147,53 @@ jobs:
           cp .env.example .env
           npm ci
           npx prisma generate
+          if DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:1/db_patterns npm run seed; then
+            echo "seed against a closed port exited 0"; exit 1
+          fi
+          echo "PROOF seed: a failing seed exits non-zero"
           npm run seed
+          counts=$(docker compose exec -T postgres-primary psql -U postgres -d db_patterns -tAc \
+            'SELECT (SELECT count(*) FROM products), (SELECT count(*) FROM authors), (SELECT count(*) FROM posts), (SELECT count(*) FROM accounts)')
+          echo "PROOF seed: products|authors|posts|accounts = $counts"
+          [ "$counts" = "100002|1000|10000|2" ]
           curl -fsS http://localhost:3001/connection-pool/stats
+
+      - name: README indexing plans
+        run: |
+          for path in slow fast; do
+            out=$(curl -fsS "http://localhost:3001/indexing/$path" | jq -r '"\(.planType)|\(.rows)|\(.indexUsed)"')
+            echo "PROOF indexing /$path (planType|rows|indexUsed): $out"
+            if [ "$path" = slow ]; then [ "$out" = "Seq Scan|12500|false" ]; else [ "$out" = "Bitmap Heap Scan|12500|true" ]; fi
+          done
+
+      - name: README N+1 query counts, as logged by Postgres
+        run: |
+          sql() { docker compose exec -T postgres-primary psql -U postgres -d db_patterns -qtAc "$1"; }
+          logged() { docker compose logs --no-color postgres-primary | grep -cE 'LOG: +(execute [^:]+|statement): SELECT .*FROM "public"\."(authors|posts)"' || true; }
+          sql "ALTER SYSTEM SET log_statement = 'all'"
+          sql 'SELECT pg_reload_conf()'
+          sleep 1
+          for spec in bad:10:11 fixed:10:2 bad:1000:1001 fixed:1000:2; do
+            IFS=: read -r path limit want <<< "$spec"
+            before=$(logged)
+            reported=$(curl -fsS "http://localhost:3001/n-plus-one/$path?limit=$limit" | jq .queryCount)
+            sleep 2
+            n=$(( $(logged) - before ))
+            echo "PROOF n+1 /$path?limit=$limit: queryCount $reported, SELECTs logged by Postgres $n"
+            [ "$reported" = "$want" ] && [ "$n" = "$want" ]
+          done
+          sql 'ALTER SYSTEM RESET log_statement'
+          sql 'SELECT pg_reload_conf()'
 
       - name: README run from source (npm run dev)
         run: |
+          begin=$(date +%s)
           docker compose stop app
+          took=$(( $(date +%s) - begin ))
+          code=$(docker inspect -f '{{.State.ExitCode}}' db-patterns-app)
+          echo "PROOF stop: app stopped in ${took}s with exit code $code"
+          [ "$took" -lt 8 ] && [ "$code" != 137 ]
+
           npm run dev > dev.log 2>&1 &
           ok=
           for i in $(seq 1 60); do
@@ -146,6 +202,32 @@ jobs:
           done
           if [ -z "$ok" ]; then cat dev.log; exit 1; fi
           echo "PROOF dev server: $out"
+
+          # The read endpoint must reach the replica, not fall back to the primary.
+          reads() { docker compose exec -T postgres-replica psql -U postgres -d db_patterns -tAc "SELECT count(*) FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND query LIKE '%\"public\".\"products\"%'"; }
+          before=$(reads)
+          curl -fsS http://localhost:3001/read-replica/products > /dev/null
+          after=$(reads)
+          echo "PROOF dev server: replica sessions that read products: $before before the GET, $after after"
+          [ "$before" = 0 ] && [ "$after" -ge 1 ]
+
+      - name: npm run start:prod on the host
+        run: |
+          # Stop the dev server of the previous step.
+          pkill -f 'nest start' || true
+          pkill -f 'dist/main' || true
+          for i in $(seq 1 20); do curl -fsS http://localhost:3001/connection-pool/stats > /dev/null 2>&1 || break; sleep 1; done
+          if curl -fsS http://localhost:3001/connection-pool/stats > /dev/null 2>&1; then echo "port 3001 still in use"; exit 1; fi
+          npm run build
+          test -f dist/main.js
+          npm run start:prod > prod.log 2>&1 &
+          ok=
+          for i in $(seq 1 30); do
+            if out=$(curl -fsS http://localhost:3001/connection-pool/stats 2>/dev/null); then ok=1; break; fi
+            sleep 1
+          done
+          if [ -z "$ok" ]; then cat prod.log; exit 1; fi
+          echo "PROOF start:prod (dist/main.js): $out"
 
       - name: Replica survives a restart
         run: |
@@ -159,6 +241,36 @@ jobs:
           done
           echo "PROOF restart: replica has $n products, state $state"
           [ "$n" = "100002" ] && [ "$state" = "streaming" ]
+
+      - name: Replica health follows the stream, and a waiting replica stops promptly
+        run: |
+          healthy() { docker compose exec -T postgres-replica psql -U postgres -d db_patterns -tAc "SELECT pg_is_in_recovery() AND EXISTS (SELECT 1 FROM pg_stat_wal_receiver WHERE status = 'streaming')"; }
+          stop_timed() { begin=$(date +%s); docker stop -t 30 "$1" > /dev/null; took=$(( $(date +%s) - begin )); code=$(docker inspect -f '{{.State.ExitCode}}' "$1"); }
+
+          docker compose stop postgres-primary
+          for i in $(seq 1 30); do [ "$(healthy)" = f ] && break; sleep 1; done
+          echo "PROOF health: primary stopped, replica healthcheck query returns $(healthy)"
+          [ "$(healthy)" = f ]
+
+          # An empty PGDATA keeps the entrypoint in its wait loop.
+          docker compose run -d --no-deps --name replica-waiter -e PGDATA=/tmp/pgdata postgres-replica
+          sleep 3
+          docker logs replica-waiter 2>&1 | grep -q "waiting for the primary"
+          stop_timed replica-waiter
+          echo "PROOF stop: waiting replica stopped in ${took}s with exit code $code"
+          [ "$took" -lt 8 ] && [ "$code" != 137 ]
+          docker rm replica-waiter > /dev/null
+
+          docker compose up -d --wait --wait-timeout 120 postgres-primary postgres-replica
+          for i in $(seq 1 60); do [ "$(healthy)" = t ] && break; sleep 1; done
+          echo "PROOF health: primary started, replica healthcheck query returns $(healthy)"
+          [ "$(healthy)" = t ]
+
+          stop_timed db-patterns-replica
+          echo "PROOF stop: running replica stopped in ${took}s with exit code $code"
+          [ "$took" -lt 20 ] && [ "$code" = 0 ]
+          docker compose logs --no-color postgres-replica | grep -q "received fast shutdown request"
+          echo "PROOF stop: Postgres logged 'received fast shutdown request'"
 
       - name: Logs on failure
         if: failure()

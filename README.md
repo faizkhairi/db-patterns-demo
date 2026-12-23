@@ -25,8 +25,8 @@ Built by [Faiz Khairi](https://github.com/faizkhairi) as a companion to [microse
 ## Quick Start
 
 ### Prerequisites
-- [Docker](https://www.docker.com/get-started) 20.10+
-- [Node.js](https://nodejs.org/) 20+
+- [Docker](https://www.docker.com/get-started) with Docker Compose v2
+- [Node.js](https://nodejs.org/) 24 (only needed to seed data or to run the app outside Docker)
 
 ### Run the Stack
 
@@ -34,21 +34,35 @@ Built by [Faiz Khairi](https://github.com/faizkhairi) as a companion to [microse
 git clone https://github.com/faizkhairi/db-patterns-demo.git
 cd db-patterns-demo
 
-cp .env.example .env
-
-# Starts primary Postgres, replica Postgres, and PgBouncer
+# Builds the app, then starts the primary, the streaming replica, PgBouncer,
+# a one-off migration job and the API on http://localhost:3001
 docker compose up -d
 
-npm install
+# Seed 100k products, 1k authors with 10 posts each, and 2 demo accounts.
+# Run once: the author emails are unique, so a second run fails on them.
+cp .env.example .env
+npm ci
 npx prisma generate
-npx prisma migrate dev --name init
-
-# Seed 100k products, 1k authors with 10 posts each, and 2 demo accounts
 npm run seed
-
-npm run dev
-# API available at http://localhost:3001
 ```
+
+To run the API from source with reload instead of in Docker:
+
+```bash
+docker compose stop app
+npm run dev
+```
+
+The replication role and slot are created only when the primary initialises an empty data volume. If you have volumes from an earlier version of this repo, remove them first with `docker compose down -v` (this deletes the demo data).
+
+All published ports are bound to `127.0.0.1`. The passwords in `docker-compose.yml` are demo values for local use only.
+
+| Service | Host port |
+|---------|-----------|
+| API | 3001 |
+| Primary Postgres | 5440 |
+| Replica Postgres (read-only) | 5441 |
+| PgBouncer | 5442 |
 
 ---
 
@@ -68,7 +82,9 @@ npm run dev
 
 ### Connection Pooling (`P2-D`)
 
-`docker-compose.yml` runs Postgres directly on port 5440 and through PgBouncer (transaction pooling mode, pool size 10) on port 5442. `GET /connection-pool/stats` queries `pg_stat_activity` to show live connection counts. Point load at 5440 directly and connections scale 1:1 with concurrent requests; point the same load at 5442 and Postgres-side connections stay capped near the pool size.
+`docker-compose.yml` publishes the primary directly on port 5440 and through PgBouncer (transaction pooling mode, pool size 10) on port 5442. `GET /connection-pool/stats` queries `pg_stat_activity` to show live connection counts. Put concurrent load on 5440 and each client holds its own Postgres connection; put the same load on 5442 and Postgres-side connections stay at or below the pool size. CI checks this with 30 `pgbench` clients.
+
+The app itself connects directly to the primary, not through PgBouncer. To point Prisma at port 5442, add `?pgbouncer=true` to the connection URL.
 
 ### Query Execution Plans (`P2-E`)
 
@@ -80,7 +96,20 @@ npm run dev
 
 ### Read Replicas (`P2-G`)
 
-`docker-compose.yml` provisions a second Postgres container (`postgres-replica`) alongside the primary. `ReadReplicaService` holds a second `PrismaClient` pointed at `REPLICA_DATABASE_URL` for reads, while the injected `PrismaService` (pointed at the primary) handles writes. This mirrors the real-world pattern of routing read-heavy traffic to a replica while keeping writes strongly consistent on the primary. In production, this would be Prisma's `readReplicas` extension or a proxy like PgBouncer/pgpool with read/write splitting.
+`postgres-replica` is a physical streaming replica of the primary, running as a hot standby:
+
+- When the primary first initialises, `docker/primary/01-replication.sh` creates a `replicator` role, a replication slot and the matching `pg_hba.conf` entry.
+- When the replica first starts, `docker/replica/entrypoint.sh` waits for the primary, copies it with `pg_basebackup -R -X stream` and starts Postgres in standby mode.
+- The replica rejects writes. Replication is asynchronous, so a read can briefly lag behind a write.
+- The slot keeps WAL for a stopped replica, up to 1 GB (`max_slot_wal_keep_size`). Past that the slot is invalidated; `docker compose down -v` rebuilds both databases.
+
+`ReadReplicaService` holds a second `PrismaClient` pointed at `REPLICA_DATABASE_URL` for reads, while the injected `PrismaService` (pointed at the primary) handles writes. In a larger application this routing is usually done with Prisma's read replicas extension or a proxy with read/write splitting, such as pgpool.
+
+To see the replication state:
+
+```bash
+docker compose exec postgres-primary psql -U postgres -c "SELECT usename, state, sync_state FROM pg_stat_replication;"
+```
 
 ---
 
@@ -89,8 +118,8 @@ npm run dev
 - **NestJS**: modular structure, one module per pattern
 - **Prisma ORM**: schema in `prisma/schema.prisma`, raw `$queryRaw`/`$queryRawUnsafe` where the pattern requires seeing the actual SQL plan
 - **PostgreSQL 16**: primary + streaming replica
-- **PgBouncer**: connection pooling in transaction mode
-- **Docker Compose**: one-command local environment
+- **PgBouncer**: connection pooling in transaction mode, on port 5442
+- **Docker Compose**: the whole stack, including the app, with one command. CI starts it and checks replication, the read-only replica and the connection cap
 
 ---
 

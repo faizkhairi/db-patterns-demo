@@ -135,6 +135,18 @@ jobs:
           npm run seed
           curl -fsS http://localhost:3001/connection-pool/stats
 
+      - name: README run from source (npm run dev)
+        run: |
+          docker compose stop app
+          npm run dev > dev.log 2>&1 &
+          ok=
+          for i in $(seq 1 60); do
+            if out=$(curl -fsS http://localhost:3001/connection-pool/stats 2>/dev/null); then ok=1; break; fi
+            sleep 1
+          done
+          if [ -z "$ok" ]; then cat dev.log; exit 1; fi
+          echo "PROOF dev server: $out"
+
       - name: Replica survives a restart
         run: |
           docker compose restart postgres-replica

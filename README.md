@@ -27,6 +27,7 @@ Built by [Faiz Khairi](https://github.com/faizkhairi) as a companion to [microse
 ### Prerequisites
 - [Docker](https://www.docker.com/get-started) with Docker Compose v2
 - [Node.js](https://nodejs.org/) 24 (only needed to seed data or to run the app outside Docker)
+- PostgreSQL 16 client tools (`psql`, `pg_dump`, `pg_restore`), only for the backup scripts
 
 ### Run the Stack
 
@@ -39,7 +40,7 @@ cd db-patterns-demo
 docker compose up -d
 
 # Seed 100k products, 1k authors with 10 posts each, and 2 demo accounts.
-# Run once: the author emails are unique, so a second run fails on them.
+# Run once: a second run adds another 100k products, then fails on the unique author emails.
 cp .env.example .env
 npm ci
 npx prisma generate

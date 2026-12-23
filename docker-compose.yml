@@ -1,54 +1,79 @@
-version: '3.8'
+# Local demo only. The passwords are demo values and every port is bound to 127.0.0.1.
+
+x-postgres-image: &postgres-image postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
 
 services:
   postgres-primary:
-    image: postgres:16-alpine
+    image: *postgres-image
     container_name: db-patterns-primary
+    # Caps the WAL kept for the replication slot while the replica is stopped.
+    command: ["postgres", "-c", "max_slot_wal_keep_size=1GB"]
     environment:
       POSTGRES_DB: db_patterns
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
-      POSTGRES_INITDB_ARGS: "--wal-level=replica"
+      REPLICATION_PASSWORD: replicator
     volumes:
       - primary-data:/var/lib/postgresql/data
+      - ./docker/primary:/docker-entrypoint-initdb.d:ro
     ports:
-      - "5440:5432"
+      - "127.0.0.1:5440:5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres"]
-      interval: 10s
+      # TCP on purpose: the temporary server used during initialisation only listens on a socket.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres"]
+      interval: 5s
       timeout: 5s
-      retries: 5
+      retries: 20
 
   postgres-replica:
-    image: postgres:16-alpine
+    image: *postgres-image
     container_name: db-patterns-replica
+    entrypoint: ["sh", "/replica/entrypoint.sh"]
     environment:
-      POSTGRES_DB: db_patterns
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
+      PGDATA: /var/lib/postgresql/data/pgdata
+      REPLICATION_PASSWORD: replicator
     volumes:
       - replica-data:/var/lib/postgresql/data
+      - ./docker/replica:/replica:ro
     ports:
-      - "5441:5432"
+      - "127.0.0.1:5441:5432"
+    depends_on:
+      postgres-primary:
+        condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres"]
-      interval: 10s
+      test: ["CMD-SHELL", "psql -h 127.0.0.1 -U postgres -d db_patterns -tAc 'SELECT pg_is_in_recovery()' | grep -qx t"]
+      interval: 5s
       timeout: 5s
-      retries: 5
+      retries: 20
 
   pgbouncer:
-    image: edoburu/pgbouncer:latest
+    image: edoburu/pgbouncer:v1.26.2-p0@sha256:001ba8507c02529935f25116d7ca678b95a1112c7b1d8b682f6d986b8c76f28c
     container_name: db-patterns-pgbouncer
     environment:
       DB_HOST: postgres-primary
       DB_PORT: 5432
       DB_USER: postgres
       DB_PASSWORD: postgres
+      # Postgres 16 stores passwords as SCRAM; the image defaults to md5.
+      AUTH_TYPE: scram-sha-256
       POOL_MODE: transaction
       MAX_CLIENT_CONN: 100
       DEFAULT_POOL_SIZE: 10
     ports:
-      - "5442:5432"
+      - "127.0.0.1:5442:5432"
+    depends_on:
+      postgres-primary:
+        condition: service_healthy
+
+  # One-off job: applies the Prisma migrations before the app starts.
+  migrate:
+    build:
+      context: .
+      target: build
+    user: node
+    command: ["npx", "prisma", "migrate", "deploy"]
+    environment:
+      DATABASE_URL: postgresql://postgres:postgres@postgres-primary:5432/db_patterns
     depends_on:
       postgres-primary:
         condition: service_healthy
@@ -56,17 +81,24 @@ services:
   app:
     build:
       context: .
-      dockerfile: Dockerfile
+      target: runtime
     container_name: db-patterns-app
     environment:
       DATABASE_URL: postgresql://postgres:postgres@postgres-primary:5432/db_patterns
       REPLICA_DATABASE_URL: postgresql://postgres:postgres@postgres-replica:5432/db_patterns
       PORT: 3001
     ports:
-      - "3001:3001"
+      - "127.0.0.1:3001:3001"
     depends_on:
-      postgres-primary:
+      migrate:
+        condition: service_completed_successfully
+      postgres-replica:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:3001/connection-pool/stats"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
 
 volumes:
   primary-data:

@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
@@ -14,12 +17,12 @@ jobs:
       REPLICA_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/db_patterns
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Use Node.js 20
-        uses: actions/setup-node@v4
+      - name: Use Node.js from .nvmrc
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 20
+          node-version-file: .nvmrc
           cache: npm
 
       - name: Install dependencies
@@ -33,3 +36,132 @@ jobs:
 
       - name: Test
         run: npm test -- --ci
+
+  compose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Start the stack with "docker compose up -d"
+        run: |
+          docker compose up -d --build
+          docker compose up -d --wait --wait-timeout 240 postgres-primary postgres-replica pgbouncer app
+
+      - name: (a) Replica is streaming
+        run: |
+          row=$(docker compose exec -T postgres-primary psql -U postgres -d db_patterns -tAc \
+            "SELECT r.usename, r.state, r.sync_state, s.slot_name, s.active FROM pg_stat_replication r JOIN pg_replication_slots s ON s.active_pid = r.pid")
+          echo "PROOF (a) pg_stat_replication: $row"
+          [ "$row" = "replicator|streaming|async|replica_slot|t" ]
+
+      - name: (b) A row written on the primary reaches the replica
+        run: |
+          primary() { docker compose exec -T postgres-primary psql -U postgres -d db_patterns -qtAc "$1"; }
+          replica() { docker compose exec -T postgres-replica psql -U postgres -d db_patterns -qtAc "$1"; }
+          primary "INSERT INTO accounts (id, name, balance) VALUES ('ci-row', 'ci', 1)"
+          for i in $(seq 1 10); do
+            if [ "$(replica "SELECT id FROM accounts WHERE id = 'ci-row'")" = "ci-row" ]; then
+              echo "PROOF (b) row 'ci-row' inserted on primary, read on replica (attempt $i)"
+              primary "DELETE FROM accounts WHERE id = 'ci-row'"
+              exit 0
+            fi
+            sleep 0.5
+          done
+          echo "row did not reach the replica"
+          exit 1
+
+      - name: (c) The replica rejects writes
+        run: |
+          if out=$(docker compose exec -T postgres-replica psql -U postgres -d db_patterns -c \
+              "INSERT INTO accounts (id, name, balance) VALUES ('ci-ro', 'ci', 1)" 2>&1); then
+            echo "write on the replica succeeded: $out"
+            exit 1
+          fi
+          echo "PROOF (c) $out"
+          echo "$out" | grep -q "read-only transaction"
+
+      - name: (d) The app writes to the primary and reads from the replica
+        run: |
+          replica() { docker compose exec -T postgres-replica psql -U postgres -d db_patterns -qtAc "$1"; }
+          url=http://localhost:3001/read-replica/products
+          post() { curl -fsS -X POST "$url" -H 'Content-Type: application/json' -d "{\"name\":\"$1\",\"category\":\"Books\",\"price\":9.5}" > /dev/null; }
+          names() { curl -fsS "$url" | jq -c '[.data[].name] | sort'; }
+          wait_for() { for i in $(seq 1 20); do [ "$(names)" = "$1" ] && return 0; sleep 0.5; done; echo "got $(names), wanted $1"; return 1; }
+
+          post ci-first
+          wait_for '["ci-first"]'
+          echo "PROOF (d) GET /read-replica/products after POST: $(curl -fsS "$url")"
+
+          primary_rows=$(docker compose exec -T postgres-primary psql -U postgres -d db_patterns -tAc 'SELECT id, name, category, price FROM products ORDER BY id')
+          app_rows=$(curl -fsS "$url" | jq -r '.data | sort_by(.id)[] | "\(.id)|\(.name)|\(.category)|\(.price)"')
+          [ "$primary_rows" = "$app_rows" ]
+          echo "PROOF (d) primary rows match the endpoint: $primary_rows"
+
+          # With WAL replay paused, a new write must be invisible to the read endpoint.
+          replica 'SELECT pg_wal_replay_pause()' > /dev/null
+          post ci-second
+          sleep 2
+          paused=$(names)
+          replica 'SELECT pg_wal_replay_resume()' > /dev/null
+          echo "PROOF (d) replay paused, endpoint returns: $paused"
+          [ "$paused" = '["ci-first"]' ]
+          wait_for '["ci-first","ci-second"]'
+          echo "PROOF (d) replay resumed, endpoint returns: $(names)"
+
+      - name: PgBouncer caps server connections
+        run: |
+          count() { docker compose exec -T postgres-primary psql -U postgres -d db_patterns -tAc "SELECT count(*) FROM pg_stat_activity WHERE query LIKE 'SELECT pg_sleep%' AND pid <> pg_backend_pid()"; }
+          load() { echo 'SELECT pg_sleep(0.1);' | docker compose exec -T -e PGPASSWORD=postgres postgres-primary pgbench -n -f /dev/stdin -c 30 -T 8 -h "$1" -U postgres db_patterns > /dev/null; }
+          for host in postgres-primary pgbouncer; do
+            load "$host" & pid=$!
+            sleep 4
+            n=$(count)
+            wait "$pid"
+            echo "PROOF pool: 30 clients via $host used $n Postgres connections"
+            if [ "$host" = pgbouncer ]; then [ "$n" -ge 1 ] && [ "$n" -le 10 ]; else [ "$n" -eq 30 ]; fi
+          done
+
+      - name: README seed step from the host
+        run: |
+          cp .env.example .env
+          npm ci
+          npx prisma generate
+          npm run seed
+          curl -fsS http://localhost:3001/connection-pool/stats
+
+      - name: README run from source (npm run dev)
+        run: |
+          docker compose stop app
+          npm run dev > dev.log 2>&1 &
+          ok=
+          for i in $(seq 1 60); do
+            if out=$(curl -fsS http://localhost:3001/connection-pool/stats 2>/dev/null); then ok=1; break; fi
+            sleep 1
+          done
+          if [ -z "$ok" ]; then cat dev.log; exit 1; fi
+          echo "PROOF dev server: $out"
+
+      - name: Replica survives a restart
+        run: |
+          docker compose restart postgres-replica
+          docker compose up -d --wait --wait-timeout 120 postgres-replica
+          for i in $(seq 1 30); do
+            n=$(docker compose exec -T postgres-replica psql -U postgres -d db_patterns -tAc 'SELECT count(*) FROM products')
+            state=$(docker compose exec -T postgres-primary psql -U postgres -d db_patterns -tAc 'SELECT state FROM pg_stat_replication')
+            [ "$n" = "100002" ] && [ "$state" = "streaming" ] && break
+            sleep 1
+          done
+          echo "PROOF restart: replica has $n products, state $state"
+          [ "$n" = "100002" ] && [ "$state" = "streaming" ]
+
+      - name: Logs on failure
+        if: failure()
+        run: |
+          docker compose ps -a
+          docker compose logs --no-color --tail 100

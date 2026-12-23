@@ -254,7 +254,9 @@ jobs:
 
           # An empty PGDATA keeps the entrypoint in its wait loop.
           docker compose run -d --no-deps --name replica-waiter -e PGDATA=/tmp/pgdata postgres-replica
-          sleep 3
+          # pg_isready can take a few seconds to give up on a stopped host.
+          for i in $(seq 1 30); do docker logs replica-waiter 2>&1 | grep -q "waiting for the primary" && break; sleep 1; done
+          docker logs replica-waiter 2>&1 | tail -3
           docker logs replica-waiter 2>&1 | grep -q "waiting for the primary"
           stop_timed replica-waiter
           echo "PROOF stop: waiting replica stopped in ${took}s with exit code $code"

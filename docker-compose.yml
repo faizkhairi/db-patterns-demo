@@ -29,6 +29,8 @@ services:
     image: *postgres-image
     container_name: db-patterns-replica
     entrypoint: ["sh", "/replica/entrypoint.sh"]
+    # An init process as PID 1 forwards stop signals, also while the script waits or copies.
+    init: true
     environment:
       PGDATA: /var/lib/postgresql/data/pgdata
       REPLICATION_PASSWORD: replicator
@@ -41,7 +43,10 @@ services:
       postgres-primary:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "psql -h 127.0.0.1 -U postgres -d db_patterns -tAc 'SELECT pg_is_in_recovery()' | grep -qx t"]
+      # Healthy means: a standby that is receiving WAL. It turns unhealthy while the primary is down.
+      test: ["CMD-SHELL", "psql -h 127.0.0.1 -U postgres -d db_patterns -tAc \"SELECT pg_is_in_recovery() AND EXISTS (SELECT 1 FROM pg_stat_wal_receiver WHERE status = 'streaming')\" | grep -qx t"]
+      # Covers the first pg_basebackup.
+      start_period: 5m
       interval: 5s
       timeout: 5s
       retries: 20
@@ -83,6 +88,8 @@ services:
       context: .
       target: runtime
     container_name: db-patterns-app
+    # Node does not handle SIGTERM as PID 1.
+    init: true
     environment:
       DATABASE_URL: postgresql://postgres:postgres@postgres-primary:5432/db_patterns
       REPLICA_DATABASE_URL: postgresql://postgres:postgres@postgres-replica:5432/db_patterns

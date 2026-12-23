@@ -11,7 +11,7 @@ async function main() {
   for (let batch = 0; batch < 100; batch++) {
     const data = Array.from({ length: batchSize }, (_, i) => ({
       name: `Product ${batch * batchSize + i + 1}`,
-      category: categories[Math.floor(Math.random() * categories.length)],
+      category: categories[(batch * batchSize + i) % categories.length],
       price: Math.round(Math.random() * 10000) / 100,
     }));
     await prisma.product.createMany({ data });
@@ -45,9 +45,15 @@ async function main() {
     skipDuplicates: true,
   });
 
+  // Fresh planner statistics, so the plans of the indexing endpoints are stable.
+  await prisma.$executeRawUnsafe('ANALYZE');
+
   console.log('Done: 100k products, 1k authors, 10k posts, 2 accounts');
 }
 
 main()
-  .catch(console.error)
+  .catch((error) => {
+    console.error(error);
+    process.exitCode = 1;
+  })
   .finally(() => prisma.$disconnect());

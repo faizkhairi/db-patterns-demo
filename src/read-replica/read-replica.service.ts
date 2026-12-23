@@ -7,7 +7,7 @@ export class ReadReplicaService {
   private replicaClient: PrismaClient;
 
   constructor(private prisma: PrismaService) {
-    // Direct replica connection — in production use Prisma's readReplicas extension
+    // Direct replica connection. In production, use Prisma's read replicas extension.
     this.replicaClient = new PrismaClient({
       datasources: {
         db: { url: process.env.REPLICA_DATABASE_URL || process.env.DATABASE_URL },

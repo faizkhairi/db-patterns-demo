@@ -5,14 +5,14 @@ import { PrismaService } from '../prisma/prisma.service';
 describe('QueryPlanService', () => {
   let service: QueryPlanService;
   let tx: {
-    $executeRawUnsafe: jest.Mock;
+    $executeRawUnsafe: jest.Mock<Promise<undefined>, [string]>;
     $queryRawUnsafe: jest.Mock;
   };
   let prisma: { $transaction: jest.Mock };
 
   beforeEach(() => {
     tx = {
-      $executeRawUnsafe: jest.fn().mockResolvedValue(undefined),
+      $executeRawUnsafe: jest.fn<Promise<undefined>, [string]>().mockResolvedValue(undefined),
       $queryRawUnsafe: jest.fn().mockResolvedValue([{ 'QUERY PLAN': [{ Plan: {} }] }]),
     };
     prisma = {

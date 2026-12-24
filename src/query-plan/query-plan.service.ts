@@ -1,5 +1,6 @@
 import { Injectable, BadRequestException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import type { ExplainRow } from '../common/explain.types';
 
 const ALLOWED_STATEMENTS = /^\s*(SELECT|WITH)\s/i;
 
@@ -27,7 +28,7 @@ export class QueryPlanService {
     const plan = await this.prisma.$transaction(async (tx) => {
       await tx.$executeRawUnsafe('SET TRANSACTION READ ONLY');
       await tx.$executeRawUnsafe(`SET LOCAL statement_timeout = '${STATEMENT_TIMEOUT}'`);
-      return tx.$queryRawUnsafe<any[]>(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${sql}`);
+      return tx.$queryRawUnsafe<ExplainRow[]>(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${sql}`);
     });
 
     return { plan: plan[0]['QUERY PLAN'], sql };

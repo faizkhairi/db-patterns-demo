@@ -1,12 +1,19 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 
+interface ConnectionStatsRow {
+  total_connections: number;
+  active_connections: number;
+  idle_connections: number;
+  waiting_on_lock: number;
+}
+
 @Injectable()
 export class ConnectionPoolService {
   constructor(private prisma: PrismaService) {}
 
   async getConnectionStats() {
-    const stats = await this.prisma.$queryRaw<any[]>`
+    const stats = await this.prisma.$queryRaw<ConnectionStatsRow[]>`
       SELECT
         count(*)::int AS total_connections,
         count(*) FILTER (WHERE state = 'active')::int AS active_connections,

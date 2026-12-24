@@ -9,4 +9,7 @@ async function bootstrap() {
   await app.listen(port);
   console.log(`DB Patterns Demo running on http://localhost:${port}`);
 }
-bootstrap();
+bootstrap().catch((err: unknown) => {
+  console.error(err);
+  process.exit(1);
+});

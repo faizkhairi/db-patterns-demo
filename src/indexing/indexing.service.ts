@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import type { ExplainRow } from '../common/explain.types';
 
 @Injectable()
 export class IndexingService {
@@ -29,7 +30,7 @@ export class IndexingService {
         await tx.$executeRawUnsafe('SET LOCAL enable_indexonlyscan = off');
         await tx.$executeRawUnsafe('SET LOCAL enable_bitmapscan = off');
       }
-      return tx.$queryRawUnsafe<any[]>(
+      return tx.$queryRawUnsafe<ExplainRow[]>(
         `EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM products WHERE category = $1`,
         category,
       );
@@ -37,8 +38,8 @@ export class IndexingService {
     const duration = Date.now() - start;
     const plan = result[0]['QUERY PLAN'][0].Plan;
     return {
-      planType: plan['Node Type'] as string,
-      rows: plan['Actual Rows'] as number,
+      planType: plan['Node Type'],
+      rows: plan['Actual Rows'] ?? 0,
       // A sequential scan is the only plan for this query that skips the index.
       indexUsed: plan['Node Type'] !== 'Seq Scan',
       durationMs: duration,
